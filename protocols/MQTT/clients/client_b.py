@@ -18,7 +18,16 @@ TOPIC_DATA = "file/data"
 TLS = os.getenv("TLS", "0") == "1"
 CA_FILE = os.path.join(os.getenv("CERTS_DIR", "/app/certs"), "ca.crt")
 PORT = 8883 if TLS else 1883
-KEEPALIVE = 300
+# paho-mqtt 2.1.0 does not count ordinary outgoing packets (SUBSCRIBE, PUBACK)
+# toward the keepalive, so the device sends PINGREQ every KEEPALIVE seconds
+# from connect time and drops the connection when the PINGRESP has not arrived
+# KEEPALIVE seconds later. The PINGRESP queues behind a 1 MiB PUBLISH, which
+# takes ~350 s on nbiot, so a 300 s keepalive killed 1 MB deliveries that
+# straddled the T0+600 s deadline. 1200 s leaves the PINGRESP far more time
+# than any single message delivery in the matrix.
+KEEPALIVE = 1200
+# Printed once the subscriptions are active; runner.py waits for it.
+READY_MARKER = "[client_b] READY"
 
 # Global state to keep track of the incoming file
 current_file_handle = None
@@ -145,11 +154,34 @@ def _transfer_completed_handler():
     write_to_file_mqtt(measurements)
 
 
+_data_sub_mid = None
+
+
 def on_connect(client, userdata, flags, rc):
+    global _data_sub_mid
     print("Connected to broker. Listening for files...")
     # Set QoS to max, the resulting QoS should be the one from sender
     client.subscribe(TOPIC_CTRL, qos=2)
-    client.subscribe(TOPIC_DATA, qos=2)
+    _, _data_sub_mid = client.subscribe(TOPIC_DATA, qos=2)
+
+
+def on_subscribe(client, userdata, mid, granted_qos):
+    # The broker answers SUBSCRIBEs in order, so the SUBACK for the data topic
+    # means both subscriptions are active. runner.py waits for this line
+    # before the first transfer: anything published earlier is dropped by the
+    # broker (clean session), which on slow links lost the first file.
+    if mid == _data_sub_mid:
+        print(f"{READY_MARKER} subscribed to {TOPIC_CTRL} and {TOPIC_DATA}", flush=True)
+
+
+def on_disconnect(client, userdata, rc):
+    # paho reconnects inside loop_forever; log the reason so a dropped
+    # connection (e.g. rc=16 MQTT_ERR_KEEPALIVE) is visible in the device log.
+    if rc != 0:
+        print(f"[client_b] disconnected unexpectedly: rc={rc} ({mqtt.error_string(rc)})", flush=True)
+        if current_file_handle is not None and not current_file_handle.closed:
+            print(f"[client_b] transfer of '{current_filename}' interrupted at "
+                  f"{received_chunks}/{expected_chunks} chunks", flush=True)
 
 
 def on_message(client, userdata, msg):
@@ -224,6 +256,8 @@ if __name__ == '__main__':
     client = mqtt.Client()
     client.on_connect = on_connect
     client.on_message = on_message
+    client.on_subscribe = on_subscribe
+    client.on_disconnect = on_disconnect
     if TLS:
         client.tls_set(ca_certs=CA_FILE)
         device_tls_handshake = measure_tls_handshake()

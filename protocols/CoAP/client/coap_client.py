@@ -60,10 +60,15 @@ async def transfer_file(context: Context, filename: str) -> None:
     response      = None
     goodput_mbps  = 0.0
     transfer_time = 0.0
+    last_attempt  = 0.0
 
     monitor = ResourceMonitor(sample_interval=0.01)
     monitor.start()
 
+    # time_to_transfer is end to end, as the device experiences it: failed
+    # attempts and the back-off between them count. last_attempt_s keeps the
+    # duration of the successful attempt alone (equal when retries == 0).
+    t_start = time.perf_counter()
     for attempt in range(MAX_RETRIES):
         try:
             request = Message(
@@ -73,18 +78,37 @@ async def transfer_file(context: Context, filename: str) -> None:
             )
             t0       = time.perf_counter()
             response = await context.request(request).response
-            transfer_time = max(time.perf_counter() - t0, 0.001)
+            t_end    = time.perf_counter()
+            last_attempt  = max(t_end - t0, 0.001)
+            transfer_time = max(t_end - t_start, 0.001)
             goodput_mbps  = (file_size_bytes * 8) / (transfer_time * 1_000_000)
             break
         except Exception as e:
             retries += 1
             print(f"  Attempt {attempt + 1} failed: {e}. Retrying...")
-            await asyncio.sleep(2 ** attempt)  # exponential back-off
+            if attempt + 1 < MAX_RETRIES:
+                await asyncio.sleep(2 ** attempt)  # exponential back-off
 
     if response is None:
         print(f"  Transfer failed after {MAX_RETRIES} attempts.")
-        monitor.stop()
-        return
+        resource_stats = monitor.stop()
+        # Record the failure so it is visible in the CSV, and tell the
+        # harness (non-zero exit) so it lands in transfer_failures.csv and the
+        # pcap of a transfer that never completed is not analyzed as one.
+        write_to_file_coap([{
+            "protocol":        "coap",
+            "file_size":       file_size_mb,
+            "time_to_transfer": "X",
+            "latency":         f"{latency:.4f}",
+            "goodput_mbps":    "X",
+            "integrity_ok":    False,
+            "avg_cpu_usage":   f"{resource_stats['avg_cpu_pct']:.2f}%",
+            "peak_ram_usage":  f"{resource_stats['peak_rss_mb']:.2f} MB",
+            "sample_count":    resource_stats["sample_count"],
+            "retries":         retries,
+            "last_attempt_s":  "X",
+        }])
+        return False
 
     # integrity_ok relies on the server verifying the checksum query parameter
     # and returning 4.00 Bad Request on mismatch; 2.04 Changed means the server
@@ -105,33 +129,41 @@ async def transfer_file(context: Context, filename: str) -> None:
         "avg_cpu_usage":   f"{resource_stats['avg_cpu_pct']:.2f}%",
         "peak_ram_usage":  f"{resource_stats['peak_rss_mb']:.2f} MB",
         "sample_count":    resource_stats["sample_count"],
+        "retries":         retries,
+        "last_attempt_s":  f"{last_attempt:.3f}",
     }])
 
     await asyncio.sleep(3)
+    return True
 
 
-async def transfer_all_files(files: list[str] | None = None) -> None:
+async def transfer_all_files(files: list[str] | None = None) -> bool:
+    """Transfer every file; False if any of them failed."""
     if files is None:
         files = load_binary_files()
     if not files:
         print("No .bin files found.")
-        return
+        return False
     context = await Context.create_client_context()
+    ok = True
     for filename in files:
-        await transfer_file(context, filename)
+        if await transfer_file(context, filename) is not True:
+            ok = False
+    return ok
 
 
-async def main(single_file: str | None = None) -> None:
+async def main(single_file: str | None = None) -> bool:
     await asyncio.sleep(5)  # Wait for the server container to spin up
 
     files = [single_file] if single_file else None
-    await transfer_all_files(files)
+    ok = await transfer_all_files(files)
 
     # When driven per-file via `docker compose exec` the container stays alive
     # on its own, so we only need a short courtesy delay.
     keep_alive = 3 if single_file else 30
     print(f"\nTransfer complete. Keeping alive for {keep_alive} seconds.")
     await asyncio.sleep(keep_alive)
+    return ok
 
 
 if __name__ == "__main__":
@@ -145,4 +177,6 @@ if __name__ == "__main__":
     )
     args = parser.parse_args()
 
-    asyncio.run(main(args.file))
+    # Non-zero exit tells benchmark_manager the transfer failed, so it is
+    # logged in transfer_failures.csv instead of looking like a success.
+    raise SystemExit(0 if asyncio.run(main(args.file)) else 1)

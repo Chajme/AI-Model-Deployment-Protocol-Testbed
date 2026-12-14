@@ -160,13 +160,15 @@ def write_to_file_coap(data: list[dict]):
     fieldnames = [
         'protocol',
         'file_size',
-        'time_to_transfer',
+        'time_to_transfer',   # end to end, including failed attempts + back-off
         'latency',
         'goodput_mbps',
         'integrity_ok',
         'avg_cpu_usage',
         'peak_ram_usage',
         'sample_count',
+        'retries',            # whole-file retries before success (or failure)
+        'last_attempt_s',     # duration of the successful attempt alone
     ]
     write_to_csv(output_path, fieldnames, data)
 
