@@ -46,6 +46,17 @@ TLS_PORTS = {"http": 8443, "http-get": 8443, "mqtt": 8883}
 CERTS_DIR = "certs"
 NETSHOOT_IMAGE = "nicolaka/netshoot:v0.16"
 
+# Broker protocols: the device (receiver) must be subscribed before the first
+# publish, or the broker drops the message (clean session). On nbiot + TLS the
+# device needs ~12 s to connect and subscribe, longer than the sender takes to
+# start, which lost the first file of every repetition. Value: (service, line
+# the receiver prints once its subscriptions are active).
+RECEIVER_READY = {
+    "mqtt": ("mqtt-client-b", "[client_b] READY"),
+    "mqtt-windowed": ("mqtt-client-b", "[client_b] READY"),
+}
+RECEIVER_READY_TIMEOUT_S = 180
+
 UDP_SETTLE_SECONDS = {
     "coap": 8,
     "lwm2m": 8,
@@ -78,6 +89,22 @@ def wait_for_service(env, protocol, timeout=60, tls=False):
             time.sleep(1)
 
     raise RuntimeError(f"{protocol} service {host}:{port} never became reachable")
+
+
+def wait_for_receiver(env, protocol, timeout=RECEIVER_READY_TIMEOUT_S):
+    """Block until the broker protocol's receiver reports its subscriptions active."""
+    if protocol not in RECEIVER_READY:
+        return
+    service, marker = RECEIVER_READY[protocol]
+    command = ["docker", "compose", "logs", "--no-log-prefix", service]
+    started = time.time()
+    while time.time() - started < timeout:
+        out = subprocess.run(command, env=env, capture_output=True, text=True)
+        if out.returncode == 0 and marker in out.stdout:
+            print(f"  -> {service} subscribed after {time.time() - started:.1f}s")
+            return
+        time.sleep(1)
+    raise RuntimeError(f"{service} did not report '{marker}' within {timeout}s")
 
 
 def _capture(argv, env=None, timeout=60):
@@ -222,6 +249,7 @@ def run_experiment(protocol, profile, run_id=None, files=None, qos_levels=None,
         )
 
         wait_for_service(env, protocol, tls=tls)
+        wait_for_receiver(env, protocol)
 
         runs.update_manifest(output_dir, rid, collect_provenance(env, protocol))
 
