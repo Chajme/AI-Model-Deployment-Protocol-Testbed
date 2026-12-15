@@ -156,6 +156,38 @@ def client_rows(run):
     return read_csv_rows(os.path.join(run["dir"], f"{schema_of(run['base'])}_measurements.csv"))
 
 
+def failed_transfers(run):
+    """{(size, qos)} the harness logged in the run's transfer_failures.csv.
+
+    A row for one of these is not a success even if it says integrity_ok:
+    e.g. a broker delivery that reached the device only after the harness
+    had timed it out (report-2026-12-14-run2.md, Issue 5).
+    """
+    rows = read_csv_rows(os.path.join(run["dir"], "transfer_failures.csv"))
+    if not rows:
+        return set()
+    manifest = run["manifest"]
+    by_name = dict(zip(manifest.get("files") or [], manifest.get("file_sizes") or []))
+    out = set()
+    for row in rows:
+        size = by_name.get(row.get("filename", ""))
+        if size is None:
+            continue
+        qos = str(row.get("qos", "")).strip() if schema_of(run["base"]) == "mqtt" else ""
+        out.add((size, qos))
+    return out
+
+
+def without_failed(run, rows):
+    """Client rows of a run minus those of transfers the harness logged as failed."""
+    failed = failed_transfers(run)
+    if not failed:
+        return rows
+    mqtt = schema_of(run["base"]) == "mqtt"
+    return [r for r in rows
+            if (row_size(r), str(r.get("qos", "")).strip() if mqtt else "") not in failed]
+
+
 def row_size(row):
     try:
         return round(float(row["file_size"]) * 1024 * 1024)
@@ -323,7 +355,7 @@ def collect_dataset(runs, protocols, profiles, cache, sweep_ids=None):
                 "sizes": set(),
             }
             for run in chosen:
-                entry["client"].extend(client_rows(run))
+                entry["client"].extend(without_failed(run, client_rows(run)))
                 entry["sizes"].update(run_sizes(run))
                 for key, n in attempts_of(run).items():
                     entry["attempts"][key] = entry["attempts"].get(key, 0) + n

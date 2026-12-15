@@ -221,6 +221,8 @@ def write_to_file_lwm2m(data: list[dict]):
         'avg_cpu_usage',
         'peak_ram_usage',
         'sample_count',
+        'retries',
+        'last_attempt_s',
     ]
     write_to_csv(output_path, fieldnames, data)
 

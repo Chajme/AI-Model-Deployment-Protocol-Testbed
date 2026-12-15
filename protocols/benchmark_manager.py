@@ -112,7 +112,10 @@ def run_transfer(protocol: str, filename: str, qos: int | None = None, analyze: 
     print(f"  -> Capturing to {outfile}")
 
     transfer_failed = False
-    receivers_before = _receiver_row_count(protocol)
+    receiver_timed_out = False
+    size = file_size_bytes(filename)
+    receivers_before = _receiver_row_count(protocol, size)
+    timeout = transfer_timeout(size)
     try:
         command = [
             "docker", "compose", "exec", runner["service"],
@@ -123,15 +126,15 @@ def run_transfer(protocol: str, filename: str, qos: int | None = None, analyze: 
         if qos is not None:
             command += ["--qos", str(qos)]
 
-        subprocess.run(command, check=True)
+        subprocess.run(command, check=True, timeout=timeout)
 
         # Broker protocols: the sender only hands the file to the broker over
         # the clean server-side link. Delivery to the device over the
         # constrained link continues after the sender exits, so keep the
         # capture (and the stack) up until the receiver has verified the file.
         if receivers_before is not None and not _wait_for_receiver(
-                protocol, receivers_before, file_size_bytes(filename)):
-            transfer_failed = True
+                protocol, receivers_before, size):
+            transfer_failed = receiver_timed_out = True
             exit_code = "receiver-timeout"
             print("  -> WARNING: the receiver did not report the file before the timeout")
     except subprocess.CalledProcessError as e:
@@ -140,6 +143,13 @@ def run_transfer(protocol: str, filename: str, qos: int | None = None, analyze: 
         transfer_failed = True
         exit_code = e.returncode
         print(f"  -> WARNING: transfer process exited with code {e.returncode}")
+    except subprocess.TimeoutExpired:
+        # Safety net for a client that hangs (the clients have their own,
+        # tighter timeouts): the exec is gone, stop the process it started.
+        transfer_failed = True
+        exit_code = "harness-timeout"
+        print(f"  -> WARNING: transfer did not finish within {timeout:.0f}s; stopping it")
+        _kill_in_container(runner["service"], runner["module"])
     finally:
         stop_capture_run(protocol, outfile, runs.pcap_dir())
 
@@ -147,12 +157,18 @@ def run_transfer(protocol: str, filename: str, qos: int | None = None, analyze: 
 
     if transfer_failed:
         _log_transfer_failure(protocol, filename, qos, exit_code)
+        if receiver_timed_out:
+            # The message is still in flight on the device's connection (e.g.
+            # TCP stuck in retransmission backoff). Let it drain before the
+            # next file starts, so it cannot share that file's capture or
+            # link. A late row stays a failure: the export drops rows of
+            # transfers listed in transfer_failures.csv.
+            _drain_receiver(protocol, receivers_before, size)
         return
 
     if not analyze:
         return
 
-    size = file_size_bytes(filename)
     pcap_path = os.path.join(runs.pcap_dir(), os.path.basename(outfile))
 
     try:
@@ -180,10 +196,49 @@ RECEIVER_SERVICE = {"mqtt": "mqtt-client-b", "mqtt-windowed": "mqtt-client-b",
 # Slowest delivery rate the wait has to allow for (NB-IoT is ~25 kbit/s).
 RECEIVER_MIN_BPS = int(os.getenv("RECEIVER_MIN_BPS", "16000"))
 RECEIVER_BASE_TIMEOUT_S = 120
+# After a receiver-timeout, how long to wait for the stuck message to arrive
+# (or give up) before the next transfer starts on the same stack.
+RECEIVER_DRAIN_S = int(os.getenv("RECEIVER_DRAIN_S", "900"))
+
+# Harness safety net per transfer (docker compose exec). Deliberately loose:
+# it must outlast every client's own retries and timeouts (LwM2M: 3 attempts
+# at its slowest per-profile floor) and only stops a client that hangs.
+TRANSFER_BASE_TIMEOUT_S = 3600
+TRANSFER_MIN_BPS = 2000
+TRANSFER_ATTEMPTS = 3
 
 
-def _receiver_row_count(protocol: str) -> int | None:
-    """Receiver rows already in the active run's CSV (None = not applicable)."""
+def transfer_timeout(size_bytes: int) -> float:
+    if os.getenv("TRANSFER_TIMEOUT_S"):             # fixed override (tests)
+        return float(os.environ["TRANSFER_TIMEOUT_S"])
+    return TRANSFER_BASE_TIMEOUT_S + TRANSFER_ATTEMPTS * size_bytes * 8 / TRANSFER_MIN_BPS
+
+
+def _kill_in_container(service: str, module: str) -> None:
+    """Stop the transfer process a timed-out `compose exec` left running."""
+    script = (
+        "import os,signal,sys\n"
+        "for p in os.listdir('/proc'):\n"
+        "    if p.isdigit() and int(p) != os.getpid():\n"
+        "        try: c=open(f'/proc/{p}/cmdline','rb').read().replace(b'\\0',b' ')\n"
+        "        except OSError: continue\n"
+        "        if sys.argv[1].encode() in c:\n"
+        "            os.kill(int(p), signal.SIGKILL); print('killed', p)\n"
+    )
+    try:
+        subprocess.run(["docker", "compose", "exec", "-T", service, "python", "-c", script, module],
+                       timeout=60)
+    except Exception as e:
+        print(f"  -> WARNING: could not stop the transfer in {service}: {e!r}")
+
+
+def _receiver_row_count(protocol: str, size_bytes: int) -> int | None:
+    """Receiver rows for a file of this size already in the active run's CSV.
+
+    Counting only rows of the file being sent (sizes in a run are distinct)
+    keeps a late row of an earlier, timed-out file from being taken as this
+    transfer finishing. None = not a broker protocol.
+    """
     kind = RECEIVER_CSV.get(protocol)
     run_id = runs.active_run_id()
     if kind is None or not run_id:
@@ -194,21 +249,42 @@ def _receiver_row_count(protocol: str) -> int | None:
                         f"{kind}_measurements.csv")
     if not os.path.isfile(path):
         return 0
+
+    def same_file(row):
+        try:
+            return round(float(row["file_size"]) * 1024 * 1024) == size_bytes
+        except (KeyError, TypeError, ValueError):
+            return False
+
     try:
         with open(path, newline="", encoding="utf-8") as fh:
-            return sum(1 for row in csv.DictReader(fh) if row.get("side") == "receiver")
+            return sum(1 for row in csv.DictReader(fh)
+                       if row.get("side") == "receiver" and same_file(row))
     except OSError:
         return 0
 
 
+def _drain_receiver(protocol: str, before: int, size_bytes: int) -> None:
+    """After a receiver-timeout, wait up to RECEIVER_DRAIN_S for the late row."""
+    print(f"  -> waiting up to {RECEIVER_DRAIN_S}s for the stuck delivery to drain ...")
+    started = time.time()
+    while time.time() - started < RECEIVER_DRAIN_S:
+        if (_receiver_row_count(protocol, size_bytes) or 0) > before:
+            print(f"  -> late delivery arrived after another {time.time() - started:.0f}s "
+                  "(still counted as failed)")
+            return
+        time.sleep(2)
+    print("  -> WARNING: the delivery did not drain; the next transfer shares the stack with it")
+
+
 def _wait_for_receiver(protocol: str, before: int, size_bytes: int) -> bool:
-    """Block until the receiver writes a new row; False on timeout."""
+    """Block until the receiver writes a row for this file; False on timeout."""
     timeout = RECEIVER_BASE_TIMEOUT_S + size_bytes * 8 / RECEIVER_MIN_BPS
     deadline = time.time() + timeout
     next_note = time.time() + 30
     next_check = time.time() + 10
     while time.time() < deadline:
-        if (_receiver_row_count(protocol) or 0) > before:
+        if (_receiver_row_count(protocol, size_bytes) or 0) > before:
             return True
         if time.time() >= next_check:
             # Fail fast when the receiver process died (its container exits):
