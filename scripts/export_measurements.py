@@ -933,7 +933,9 @@ def aggregate_cell(values, ok, attempts):
     numbers = [n for n in (to_number(v) if not isinstance(v, (int, float)) else float(v)
                            for v in values) if n is not None]
     if not numbers:
-        if attempts:
+        # No value: "failed" only when no transfer succeeded. With successes
+        # the metric does not apply (e.g. TLS handshake of a non-TLS column).
+        if attempts and ok == 0:
             return f"failed (0/{attempts})"
         return DASH
     q1, median, q3 = quartiles(numbers)
