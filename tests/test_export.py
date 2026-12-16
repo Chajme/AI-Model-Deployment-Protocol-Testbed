@@ -131,3 +131,47 @@ def test_newest_complete_run_is_picked_without_sweep(tmp_path):
 
 def test_aggregate_cell_single_run_shows_value_and_n():
     assert ex.aggregate_cell(["0.362"], ok=1, attempts=1) == "0.362 n=1 100%" + ex.FLAG
+
+
+def test_deadline_timeouts_are_failures_not_missing(tmp_path):
+    # Two of three transfers were stopped at a 6 h per-transfer deadline.
+    manifest = {"protocol": "http-get", "network_profile": "good", "sweep_id": "s1",
+                "file_sizes": [1048576], "files": ["binary_file_1mb.bin"],
+                "transfer_deadline_s": 21600}
+    for i, rows in enumerate([[http_get_row(1.0, "1.0")], [], []], 1):
+        write_run(tmp_path, f"r{i}", {**manifest, "repeat_index": i}, rows, "http-get")
+        if not rows:
+            with open(os.path.join(tmp_path, f"r{i}", "transfer_failures.csv"), "w",
+                      newline="", encoding="utf-8") as fh:
+                fh.write("protocol,filename,qos,exit_code\n"
+                         "http-get,binary_file_1mb.bin,,deadline\n")
+    runs = ex.load_runs(str(tmp_path))
+    dataset = ex.collect_dataset(runs, ["http-get"], ["good"], cache={}, sweep_ids={"s1"})
+    entry = dataset[("http-get", "good")]
+    assert entry["deadline_misses"] == {(1048576, ""): 2}
+
+    ex.AGGREGATE = True
+    field = ex.make_client_field(ex.TRANSFER_FIELD)
+    cell = ex.render_cell(dataset, "http-get", "good", "", 1048576, field, ex.cell_raw)
+    assert cell == "1 n=1 33%" + ex.FLAG + " (2 timed out at 6 h)"
+
+
+def test_attempted_size_without_rows_is_failed_not_not_run(tmp_path):
+    manifest = {"protocol": "coap", "network_profile": "good", "sweep_id": "s1",
+                "file_sizes": [1048576], "files": ["binary_file_1mb.bin"],
+                "transfer_deadline_s": 21600}
+    write_run(tmp_path, "r1", {**manifest, "repeat_index": 1}, [], "coap")
+    with open(os.path.join(tmp_path, "r1", "transfer_failures.csv"), "w",
+              newline="", encoding="utf-8") as fh:
+        fh.write("protocol,filename,qos,exit_code\ncoap,binary_file_1mb.bin,,deadline\n")
+    runs = ex.load_runs(str(tmp_path))
+    dataset = ex.collect_dataset(runs, ["coap"], ["good"], cache={}, sweep_ids={"s1"})
+    entry = dataset[("coap", "good")]
+    table = "\n".join(ex.render_client_table("coap", entry["client"], entry))
+    assert "failed (0/1, 1 timed out at 6 h)" in table
+    assert "| 250 KB | not run |" in table
+
+    ex.AGGREGATE = True
+    field = ex.make_client_field(ex.TRANSFER_FIELD)
+    cell = ex.render_cell(dataset, "coap", "good", "", 1048576, field, ex.cell_raw)
+    assert cell == "failed (0/1, 1 timed out at 6 h)"

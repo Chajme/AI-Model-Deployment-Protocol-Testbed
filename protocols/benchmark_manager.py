@@ -116,6 +116,12 @@ def run_transfer(protocol: str, filename: str, qos: int | None = None, analyze: 
     size = file_size_bytes(filename)
     receivers_before = _receiver_row_count(protocol, size)
     timeout = transfer_timeout(size)
+    deadline = transfer_deadline()
+    if deadline is not None and deadline < timeout:
+        timeout = deadline
+    else:
+        deadline = None                 # the safety net is the tighter bound
+    started = time.time()
     try:
         command = [
             "docker", "compose", "exec", runner["service"],
@@ -132,11 +138,17 @@ def run_transfer(protocol: str, filename: str, qos: int | None = None, analyze: 
         # the clean server-side link. Delivery to the device over the
         # constrained link continues after the sender exits, so keep the
         # capture (and the stack) up until the receiver has verified the file.
+        remaining = None if deadline is None else max(deadline - (time.time() - started), 0)
         if receivers_before is not None and not _wait_for_receiver(
-                protocol, receivers_before, size):
+                protocol, receivers_before, size, limit_s=remaining):
             transfer_failed = receiver_timed_out = True
-            exit_code = "receiver-timeout"
-            print("  -> WARNING: the receiver did not report the file before the timeout")
+            if remaining is not None and time.time() - started >= deadline:
+                exit_code = "deadline"
+                print(f"  -> WARNING: the receiver did not report the file within the "
+                      f"{deadline:.0f}s deadline")
+            else:
+                exit_code = "receiver-timeout"
+                print("  -> WARNING: the receiver did not report the file before the timeout")
     except subprocess.CalledProcessError as e:
         # One failed transfer must not abort the rest of the sweep; the client
         # has already logged a failure row for this file.
@@ -147,8 +159,13 @@ def run_transfer(protocol: str, filename: str, qos: int | None = None, analyze: 
         # Safety net for a client that hangs (the clients have their own,
         # tighter timeouts): the exec is gone, stop the process it started.
         transfer_failed = True
-        exit_code = "harness-timeout"
-        print(f"  -> WARNING: transfer did not finish within {timeout:.0f}s; stopping it")
+        if deadline is not None:
+            exit_code = "deadline"
+            print(f"  -> WARNING: transfer did not finish within the {deadline:.0f}s "
+                  "deadline; stopping it (recorded as a failure)")
+        else:
+            exit_code = "harness-timeout"
+            print(f"  -> WARNING: transfer did not finish within {timeout:.0f}s; stopping it")
         _kill_in_container(runner["service"], runner["module"])
     finally:
         stop_capture_run(protocol, outfile, runs.pcap_dir())
@@ -214,6 +231,18 @@ def transfer_timeout(size_bytes: int) -> float:
     return TRANSFER_BASE_TIMEOUT_S + TRANSFER_ATTEMPTS * size_bytes * 8 / TRANSFER_MIN_BPS
 
 
+def transfer_deadline() -> float | None:
+    """Per-transfer deadline in seconds (runner.py --deadline-h), or None.
+
+    Unlike the safety net above, the deadline is part of the experiment: a
+    transfer still running when it expires is stopped and recorded as a
+    failure with exit_code "deadline" (all of the client's own retries
+    included). It bounds sweeps of very slow protocol/link/size combinations.
+    """
+    value = os.getenv("TRANSFER_DEADLINE_S", "").strip()
+    return float(value) if value else None
+
+
 def _kill_in_container(service: str, module: str) -> None:
     """Stop the transfer process a timed-out `compose exec` left running."""
     script = (
@@ -277,9 +306,15 @@ def _drain_receiver(protocol: str, before: int, size_bytes: int) -> None:
     print("  -> WARNING: the delivery did not drain; the next transfer shares the stack with it")
 
 
-def _wait_for_receiver(protocol: str, before: int, size_bytes: int) -> bool:
-    """Block until the receiver writes a row for this file; False on timeout."""
+def _wait_for_receiver(protocol: str, before: int, size_bytes: int,
+                       limit_s: float | None = None) -> bool:
+    """Block until the receiver writes a row for this file; False on timeout.
+
+    limit_s caps the wait (what is left of the per-transfer deadline).
+    """
     timeout = RECEIVER_BASE_TIMEOUT_S + size_bytes * 8 / RECEIVER_MIN_BPS
+    if limit_s is not None:
+        timeout = min(timeout, limit_s)
     deadline = time.time() + timeout
     next_note = time.time() + 30
     next_check = time.time() + 10

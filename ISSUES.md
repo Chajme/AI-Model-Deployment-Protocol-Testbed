@@ -30,6 +30,12 @@ hours.
 up to 1024-byte Block2 by default; a `BLOCKWISE` tuning or HTTP-fallback mode
 would change the wire profile and should be a deliberate choice).
 
+**Current handling (2026-12-16):** the main v2 matrix gates sizes per profile;
+the left-out sizes run as separate `v2-<profile>-large` sweeps at n = 3 with
+a 6 h per-transfer deadline (`runner.py --deadline-h`). A transfer that misses
+the deadline is recorded as failed, not dropped
+(docs/protocol-analysis-completion-plan.md, "Large sizes").
+
 ---
 
 ## FIXED-15 (was OPEN-5): MQTT/AMQP device link carried the data unshaped
