@@ -47,6 +47,14 @@ GRPC_BASE_TIMEOUT_S = float(os.getenv("GRPC_BASE_TIMEOUT_S", "120"))
 _DEFAULT_MIN_BPS = "16000" if os.getenv("NETWORK_PROFILE") == "nbiot" else "32000"
 GRPC_MIN_THROUGHPUT_BPS = int(os.getenv("GRPC_MIN_THROUGHPUT_BPS", _DEFAULT_MIN_BPS))
 
+# gRPC closes the connection when an HTTP/2 PING is not acknowledged within
+# grpc.http2.ping_timeout_ms (default 60 s). Our PING ACKs travel behind the
+# 1 MiB data messages, which take ~335 s each over NB-IoT, so the default
+# killed every 1 MB transfer there (report-2026-12-14-run2.md, Issue 7).
+# Same value on the server; fast links answer pings in milliseconds anyway.
+GRPC_PING_TIMEOUT_MS = int(os.getenv("GRPC_PING_TIMEOUT_MS", "600000"))
+CHANNEL_OPTIONS = [("grpc.http2.ping_timeout_ms", GRPC_PING_TIMEOUT_MS)]
+
 
 def measure_latency(channel):
     """Unary Ping round-trip (mirrors HTTP TCP-RTT style latency probe)."""
@@ -60,9 +68,9 @@ def send_file(filename):
     filepath = os.path.join(get_file_path_input(filename))
     if not os.path.exists(filepath):
         print(f"File {filepath} not found.")
-        return
+        return False
 
-    channel = grpc.insecure_channel(SERVER)
+    channel = grpc.insecure_channel(SERVER, options=CHANNEL_OPTIONS)
     grpc.channel_ready_future(channel).result(timeout=30)
 
     stub = pb_grpc.FileTransferStub(channel)
@@ -140,6 +148,7 @@ def send_file(filename):
     print(f"Integrity OK: {integrity_ok}")
     if rpc_error:
         print(f"RPC error: {rpc_error}")
+    return integrity_ok
 
 
 if __name__ == "__main__":
@@ -150,4 +159,6 @@ if __name__ == "__main__":
 
     time.sleep(5)  # Wait for server
 
-    send_file(args.file)
+    # Non-zero exit on a failed or unverified transfer, so the harness logs it
+    # in transfer_failures.csv instead of analyzing its pcap as a transfer.
+    raise SystemExit(0 if send_file(args.file) else 1)

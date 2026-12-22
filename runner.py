@@ -334,6 +334,15 @@ def main():
              "(default: random, recorded in run.json).",
     )
     parser.add_argument(
+        "--deadline-h",
+        type=float,
+        default=None,
+        help="Per-transfer deadline in hours. A transfer still running when it "
+             "expires is stopped and recorded as failed (exit_code 'deadline' in "
+             "transfer_failures.csv); the value is recorded in run.json. "
+             "Default: no deadline (only the loose hang safety net).",
+    )
+    parser.add_argument(
         "--run-id",
         default=None,
         help="Explicit run id instead of the auto-generated timestamp+protocol+profile one.",
@@ -362,6 +371,11 @@ def main():
 
     if args.repeat < 1:
         parser.error("--repeat must be >= 1")
+    if args.deadline_h is not None:
+        if args.deadline_h <= 0:
+            parser.error("--deadline-h must be > 0")
+        # run_protocol() runs in this process and reads it from the environment.
+        os.environ["TRANSFER_DEADLINE_S"] = str(round(args.deadline_h * 3600))
     if args.run_id and args.repeat > 1:
         parser.error("--run-id cannot be combined with --repeat > 1")
 
@@ -383,6 +397,8 @@ def main():
         for protocol, profile in order:
             meta = ({"sweep_id": sweep_id, "repeat_index": repeat_index, "seed": seed}
                     if sweep_id else {})
+            if args.deadline_h is not None:
+                meta["transfer_deadline_s"] = round(args.deadline_h * 3600)
             try:
                 run_experiment(protocol, profile, run_id=args.run_id,
                                files=files, qos_levels=args.qos, tls=args.tls,

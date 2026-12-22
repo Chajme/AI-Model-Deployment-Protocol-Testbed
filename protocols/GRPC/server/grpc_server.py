@@ -34,6 +34,10 @@ from output.write_csv import write_to_file_grpc
 
 CHUNK_SIZE_LIMIT = 4 * 1024 * 1024  # gRPC default max message size
 
+# PING ACK deadline, raised from gRPC's 60 s default: on NB-IoT the client's
+# ACK waits behind a 1 MiB data message (~335 s), see grpc_client.py.
+GRPC_PING_TIMEOUT_MS = int(os.getenv("GRPC_PING_TIMEOUT_MS", "600000"))
+
 
 class FileTransferServicer(pb_grpc.FileTransferServicer):
 
@@ -162,6 +166,7 @@ def serve():
         options=[
             ("grpc.max_receive_message_length", CHUNK_SIZE_LIMIT),
             ("grpc.max_send_message_length", CHUNK_SIZE_LIMIT),
+            ("grpc.http2.ping_timeout_ms", GRPC_PING_TIMEOUT_MS),
         ],
     )
     pb_grpc.add_FileTransferServicer_to_server(FileTransferServicer(), server)

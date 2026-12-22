@@ -578,12 +578,54 @@ and LwM2M need one round trip per 1 KB block, so they get smaller size limits
 
 - satellite, which isn't relevant to a cellular field test;
 - MQTT QoS 2;
-- 20 MB and 50 MB on impaired profiles.
+- 20 MB and 50 MB on impaired profiles (moved to the large-size sweeps below,
+  n = 3).
 
 Their legacy results stay in an appendix (`output/runs-legacy-v1/`). The large sizes
 are still measured on `good`, where they show the protocol differences best. On
 impaired links they would take hours per transfer, and they are far above any ESP32
 model.
+
+### Large sizes (added 2026-12-16)
+
+The devices will include Raspberry Pis, not only ESP32s, so every size up to
+50 MB is now planned on every profile. The sizes the table above leaves out
+run as their own sweeps (`v2-<profile>-large`), at **n = 3**, with a **6 h
+per-transfer deadline**:
+
+| Profile | TCP-based protocols (+ TLS rows) | CoAP / LwM2M |
+|---|---|---|
+| good | — | 20, 50 MB |
+| iot, mobile, harsh, ltem | 20, 50 MB | 5, 20, 50 MB |
+| nbiot | 5, 20, 50 MB | 1, 5, 20, 50 MB |
+
+- **Status:** CoAP is run (2026-12-16 to 2026-12-22). The other protocols are
+  planned at n = 3 and not run yet; their cells show `not run`.
+- **CoAP results:** good, ltem, mobile and iot completed every size, 3/3, with
+  no retries; iot 50 MB took about 5.94 h, 4 min inside the deadline. harsh:
+  5 MB 2/3, 20 MB 0/3, 50 MB 0/3; every failure was the client giving up
+  after repeated `ConRetransmitsExceeded`, before the deadline. nbiot: 1 MB
+  and 5 MB 3/3; 20 MB and 50 MB 0/3, all stopped at the 6 h deadline.
+- **Interrupted run:** a Windows Update restart on 2026-12-21 cut nbiot
+  repeat 2 off during its 20 MB transfer. That run is in
+  `output/runs-superseded/` with a note, and two fresh full runs replaced it.
+- **Deadline:** a transfer still running after 6 h is stopped and recorded as
+  failed (`exit_code` `deadline` in `transfer_failures.csv`; the export shows
+  `failed (0/N, k timed out at 6 h)`). It is never left out of the tables.
+- **Why 6 h:** that is longer than any TCP-based protocol needs for any file
+  in the matrix. HTTP over NB-IoT, the slowest link, measured about 362 s per
+  MB, so about 5 h for 50 MB. A transfer that needs more than 6 h is slower
+  than HTTP moving the largest file over the worst link, so it is not viable
+  next to the other protocols. The deadline covers all of a client's own
+  retries.
+- **Expected time (CoAP, linear from the measured rates):** about 141 h
+  (~6 days). The cells expected to time out were harsh 50 MB and nbiot 20 and
+  50 MB; the actual run took about 6.3 days, including the restart.
+
+    python scripts/run_v2_matrix.py --large --protocols coap
+    python scripts/export_measurements.py --sweep-id v2-good v2-iot v2-mobile v2-harsh v2-ltem v2-nbiot \
+        v2-nbiot-mqtt-tls-fix v2-harsh-coap-fix v2-harsh-amqp-fix v2-good-lwm2m-fix v2-harsh-lwm2m-fix \
+        v2-nbiot-grpc-fix v2-good-large v2-ltem-large v2-mobile-large v2-iot-large v2-harsh-large v2-nbiot-large
 
 **Missing results from the old runs:** the gaps in gRPC `mobile` and gRPC `iot` 50 MB
 came from an old fixed 600 s deadline. The current code already scales the deadline,

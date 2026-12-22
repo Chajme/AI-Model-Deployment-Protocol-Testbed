@@ -95,6 +95,11 @@ class StateReportResource(resource.Resource):
             self.registry["downloaded_event"].set()
         elif state == "1":
             self.registry["updated_event"].set()
+        elif state == "9":
+            # Device gave up on the download: end the flow (no Execute).
+            flow = self.registry.get("flow_task")
+            if flow is not None and not flow.done():
+                flow.cancel()
         print(f"[LwM2M] State report from device: {state}")
         return aiocoap.Message(code=aiocoap.CHANGED)
 
@@ -122,7 +127,15 @@ class UpdateTriggerResource(resource.Resource):
             return aiocoap.Message(code=aiocoap.SERVICE_UNAVAILABLE,
                                    payload=b"no registered client")
 
-        asyncio.get_running_loop().create_task(
+        # One flow at a time, and each starts from clean events: a flow left
+        # over from the previous file (or a Downloaded report it saw) must not
+        # let this one send Execute before this download has finished.
+        previous = self.registry.get("flow_task")
+        if previous is not None and not previous.done():
+            previous.cancel()
+        self.registry["downloaded_event"].clear()
+        self.registry["updated_event"].clear()
+        self.registry["flow_task"] = asyncio.get_running_loop().create_task(
             self._run_update_flow(remote, filename, checksum)
         )
         return aiocoap.Message(code=aiocoap.CHANGED)
@@ -158,6 +171,8 @@ class UpdateTriggerResource(resource.Resource):
                 self.registry["updated_event"].wait(), timeout=300
             )
             print(f"[LwM2M] Update flow complete for {filename}")
+        except asyncio.CancelledError:
+            print(f"[LwM2M] Update flow ended for {filename} (device failed or new flow)")
         except Exception as e:
             print(f"[LwM2M] Update flow failed: {e}")
 
@@ -195,6 +210,7 @@ async def main():
         "downloaded_event": asyncio.Event(),
         "updated_event": asyncio.Event(),
         "execute_event": asyncio.Event(),
+        "flow_task": None,
     }
 
     update_resource = UpdateTriggerResource(registry, None)

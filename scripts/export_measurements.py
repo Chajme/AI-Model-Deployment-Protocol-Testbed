@@ -156,6 +156,43 @@ def client_rows(run):
     return read_csv_rows(os.path.join(run["dir"], f"{schema_of(run['base'])}_measurements.csv"))
 
 
+def transfer_failure_codes(run):
+    """[((size, qos), exit_code)] from the run's transfer_failures.csv."""
+    rows = read_csv_rows(os.path.join(run["dir"], "transfer_failures.csv"))
+    if not rows:
+        return []
+    manifest = run["manifest"]
+    by_name = dict(zip(manifest.get("files") or [], manifest.get("file_sizes") or []))
+    out = []
+    for row in rows:
+        size = by_name.get(row.get("filename", ""))
+        if size is None:
+            continue
+        qos = str(row.get("qos", "")).strip() if schema_of(run["base"]) == "mqtt" else ""
+        out.append(((size, qos), str(row.get("exit_code", "")).strip()))
+    return out
+
+
+def failed_transfers(run):
+    """{(size, qos)} the harness logged in the run's transfer_failures.csv.
+
+    A row for one of these is not a success even if it says integrity_ok:
+    e.g. a broker delivery that reached the device only after the harness
+    had timed it out (report-2026-12-14-run2.md, Issue 5).
+    """
+    return {key for key, _ in transfer_failure_codes(run)}
+
+
+def without_failed(run, rows):
+    """Client rows of a run minus those of transfers the harness logged as failed."""
+    failed = failed_transfers(run)
+    if not failed:
+        return rows
+    mqtt = schema_of(run["base"]) == "mqtt"
+    return [r for r in rows
+            if (row_size(r), str(r.get("qos", "")).strip() if mqtt else "") not in failed]
+
+
 def row_size(row):
     try:
         return round(float(row["file_size"]) * 1024 * 1024)
@@ -320,13 +357,20 @@ def collect_dataset(runs, protocols, profiles, cache, sweep_ids=None):
                 "pcap_results": {},
                 "pcap_status": {},
                 "attempts": {},
+                "deadline_misses": {},
+                "deadlines_s": set(),
                 "sizes": set(),
             }
             for run in chosen:
-                entry["client"].extend(client_rows(run))
+                entry["client"].extend(without_failed(run, client_rows(run)))
                 entry["sizes"].update(run_sizes(run))
                 for key, n in attempts_of(run).items():
                     entry["attempts"][key] = entry["attempts"].get(key, 0) + n
+                for key, code in transfer_failure_codes(run):
+                    if code == "deadline":
+                        entry["deadline_misses"][key] = entry["deadline_misses"].get(key, 0) + 1
+                if run["manifest"].get("transfer_deadline_s"):
+                    entry["deadlines_s"].add(int(run["manifest"]["transfer_deadline_s"]))
                 for row in read_csv_rows(os.path.join(run["dir"], "pcap_measurements.csv")):
                     try:
                         size = int(row["file_size_bytes"])
@@ -431,6 +475,32 @@ def not_run_row(label, n_columns):
     return [fmt(c, dash="") for c in cells]
 
 
+def fmt_hours(seconds):
+    hours = seconds / 3600
+    return f"{hours:g} h" if hours >= 1 else f"{seconds / 60:g} min"
+
+
+def deadline_note(entry, size, qos_key):
+    """'N timed out at 6 h' for transfers stopped at the per-transfer deadline."""
+    misses = entry.get("deadline_misses", {}).get((size, qos_key), 0)
+    if not misses:
+        return ""
+    limits = sorted(entry.get("deadlines_s") or [])
+    at = f" at {'/'.join(fmt_hours(s) for s in limits)}" if limits else ""
+    return f"{misses} timed out{at}"
+
+
+def missing_row(entry, label, n_columns, size, qos_key=""):
+    """Row for a size without client rows: failed when it was attempted."""
+    attempts = entry["attempts"].get((size, qos_key), 0) if entry else 0
+    if not attempts:
+        return not_run_row(label, n_columns)
+    note = deadline_note(entry, size, qos_key)
+    text = f"failed (0/{attempts}{', ' + note if note else ''})"
+    cells = [label, text] + [""] * (n_columns - 2)
+    return [fmt(c, dash="") for c in cells]
+
+
 # ---------------------------------------------------------------------------
 # Document 1: per-protocol detail (measurements_export.md)
 # ---------------------------------------------------------------------------
@@ -482,11 +552,22 @@ def resource_cells(row):
     )
 
 
-def render_client_table(protocol, rows):
+def render_client_table(protocol, rows, entry=None):
     schema = schema_of(protocol)
     header = CLIENT_HEADERS[schema]
     keyed = key_rows(rows)
     body = []
+
+    def with_failures(integrity, size, qos_key, side):
+        """Append 'k of N failed' when some attempts of a size failed."""
+        if not entry or side != INTEGRITY_SIDE.get(schema, ""):
+            return integrity
+        attempts = entry["attempts"].get((size, qos_key), 0)
+        failed = attempts - successes(entry, protocol, size, qos_key)
+        if attempts and failed > 0:
+            note = deadline_note(entry, size, qos_key)
+            return f"{integrity} · {failed} of {attempts} failed{', ' + note if note else ''}"
+        return integrity
 
     for size in SIZE_ORDER:
         label = size_label(size)
@@ -499,12 +580,13 @@ def render_client_table(protocol, rows):
                         continue
                     duration, goodput = duration_cell(schema, row, side, size)
                     cpu, ram, samples, integrity = resource_cells(row)
+                    integrity = with_failures(integrity, size, qos, side)
                     body.append([label, f"qos {qos}", side, duration,
                                  fmt(row.get("latency")), goodput,
                                  cpu, ram, samples, integrity])
                     emitted = True
             if not emitted:
-                body.append(not_run_row(label, len(header)))
+                body.append(missing_row(entry, label, len(header), size, "1"))
         elif schema in ("amqp", "grpc"):
             emitted = False
             for side in ("sender", "receiver"):
@@ -513,20 +595,22 @@ def render_client_table(protocol, rows):
                     continue
                 duration, goodput = duration_cell(schema, row, side, size)
                 cpu, ram, samples, integrity = resource_cells(row)
+                integrity = with_failures(integrity, size, "", side)
                 body.append([label, side, duration, fmt(row.get("latency")),
                              goodput, cpu, ram, samples, integrity])
                 emitted = True
             if not emitted:
-                body.append(not_run_row(label, len(header)))
+                body.append(missing_row(entry, label, len(header), size))
         else:
             # LwM2M rows carry side="client"; HTTP/CoAP have no side column.
             side_key = "client" if schema == "lwm2m" else ""
             row = agg_row(keyed.get((size, "", side_key)))
             if row is None:
-                body.append(not_run_row(label, len(header)))
+                body.append(missing_row(entry, label, len(header), size))
                 continue
             duration, goodput = duration_cell(schema, row, "", size)
             cpu, ram, samples, integrity = resource_cells(row)
+            integrity = with_failures(integrity, size, "", side_key)
             if schema == "http":
                 body.append([label, duration, fmt(row.get("latency_tcp_rtt")),
                              fmt(row.get("latency_ttfb")), goodput,
@@ -609,8 +693,15 @@ def render_pcap_table(entry):
         else:
             body.append(_pcap_aggregate(label, qos_cell, size, results))
 
+    attempted = {size for size, _ in entry.get("attempts", {})}
     for size in SIZE_ORDER:
-        if size not in seen_sizes:
+        if size in seen_sizes:
+            continue
+        if size in attempted:
+            # Failed transfers are captured but not analyzed (benchmark_manager).
+            body.append([size_label(size), "", "failed transfer (not analyzed)"]
+                        + [""] * (len(PCAP_HEADER) - 3))
+        else:
             body.append(not_run_row(size_label(size), len(PCAP_HEADER)))
 
     return md_table(PCAP_HEADER, body)
@@ -642,8 +733,9 @@ def render_protocol(dataset, protocol, profiles):
             note += (
                 " — *partial run: some sizes were attempted but never"
                 " completed/recorded client-side (large files struggle under"
-                " this profile, ISSUES.md OPEN-4); missing client sizes are"
-                " marked 'not run' and the packet-side table may still list"
+                " this profile, ISSUES.md OPEN-4); attempted sizes without a"
+                " client row are marked 'failed' (or 'not run' when never"
+                " attempted) and the packet-side table may still list"
                 " their (degraded) captures.*"
             )
         lines.append(note)
@@ -651,7 +743,7 @@ def render_protocol(dataset, protocol, profiles):
 
         lines.append("#### Client measurements")
         lines.append("")
-        lines.extend(render_client_table(protocol, entry["client"]))
+        lines.extend(render_client_table(protocol, entry["client"], entry))
         lines.append("")
         lines.append("#### Packet-side measurements (pcap, re-analyzed)")
         lines.append("")
@@ -716,7 +808,12 @@ def build_footnotes_v2(commit):
 
 - **Statistics.** Every cell aggregates all runs of the selected sweep(s):
   `median [Q1–Q3]` over the repetitions (inclusive quartiles). A single
-  value means one run. **Integrity** shows verified transfers / rows.
+  value means one run. **Integrity** shows verified transfers / rows;
+  `· k of N failed` follows it when k of the N attempts of that size failed.
+- **Failed sizes.** A size that was attempted but produced no verified row
+  shows `failed (0/N)`; `k timed out at 6 h` counts transfers stopped at the
+  sweep's per-transfer deadline (`runner.py --deadline-h`, recorded in
+  run.json). `not run` means the size was never attempted for that cell.
 - All pcap time metrics (`Duration s²`, `Pcap goodput`, `Wire Mbps`) are
   re-analyzed from the stored pcaps with the analyzer at commit {commit}.
   `n=` after the pcap duration is the number of captures aggregated;
@@ -877,11 +974,14 @@ def make_pcap_field(result_key):
 
 
 def success_info(dataset, protocol, profile, qos, size):
+    """(verified, attempts, deadline note or "") for one cell."""
     entry = dataset.get((protocol, profile))
     if entry is None:
-        return 0, 0
+        return 0, 0, ""
     qos_key = qos if schema_of(protocol) == "mqtt" else ""
-    return successes(entry, protocol, size, qos), entry["attempts"].get((size, qos_key), 0)
+    return (successes(entry, protocol, size, qos),
+            entry["attempts"].get((size, qos_key), 0),
+            deadline_note(entry, size, qos_key))
 
 
 def cell_raw(values):
@@ -896,13 +996,20 @@ def cell_int(values):
     return str(values[0]) if values else DASH
 
 
-def aggregate_cell(values, ok, attempts):
-    """median [Q1-Q3] n=N S% (dagger when n < MIN_N or success < 100 %)."""
+def aggregate_cell(values, ok, attempts, timeout_note=""):
+    """median [Q1-Q3] n=N S% (dagger when n < MIN_N or success < 100 %).
+
+    timeout_note (e.g. "3 timed out at 6 h") names failures that were
+    transfers stopped at the sweep's per-transfer deadline.
+    """
     numbers = [n for n in (to_number(v) if not isinstance(v, (int, float)) else float(v)
                            for v in values) if n is not None]
     if not numbers:
-        if attempts:
-            return f"failed (0/{attempts})"
+        # No value: "failed" only when no transfer succeeded. With successes
+        # the metric does not apply (e.g. TLS handshake of a non-TLS column).
+        if attempts and ok == 0:
+            extra = f", {timeout_note}" if timeout_note else ""
+            return f"failed (0/{attempts}{extra})"
         return DASH
     q1, median, q3 = quartiles(numbers)
     if len(numbers) == 1:
@@ -913,6 +1020,8 @@ def aggregate_cell(values, ok, attempts):
         text += f" {100 * ok / attempts:.0f}%"
     if len(numbers) < MIN_N or (attempts and ok < attempts):
         text += FLAG
+    if timeout_note:
+        text += f" ({timeout_note})"
     return text
 
 
@@ -920,8 +1029,8 @@ def render_cell(dataset, protocol, profile, qos, size, field_fn, legacy_fmt):
     values = field_fn(dataset, protocol, profile, qos, size)
     if not AGGREGATE:
         return legacy_fmt(values)
-    ok, attempts = success_info(dataset, protocol, profile, qos, size)
-    return aggregate_cell(values, ok, attempts)
+    ok, attempts, note = success_info(dataset, protocol, profile, qos, size)
+    return aggregate_cell(values, ok, attempts, note)
 
 
 def active_columns(dataset, profiles):
@@ -1002,7 +1111,9 @@ def build_comparison_footnotes():
   transfers / attempts recorded in run.json, so a transfer that crashed
   without writing a row still counts as a failure. {FLAG} marks cells with
   n < {MIN_N} or a success rate below 100 %. `failed (0/N)` means every
-  attempt failed.
+  attempt failed. `k timed out at 6 h` counts transfers stopped at the
+  sweep's per-transfer deadline (`runner.py --deadline-h`, recorded in
+  run.json): they count as failures, never as missing data.
 - Transfer time and goodput are the **device-side** view wherever the
   device receives the data: MQTT/AMQP use the receiver's delivery time
   (metadata arrival → file verified; the publisher sits on the clean
