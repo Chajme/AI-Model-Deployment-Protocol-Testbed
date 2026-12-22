@@ -558,6 +558,17 @@ def render_client_table(protocol, rows, entry=None):
     keyed = key_rows(rows)
     body = []
 
+    def with_failures(integrity, size, qos_key, side):
+        """Append 'k of N failed' when some attempts of a size failed."""
+        if not entry or side != INTEGRITY_SIDE.get(schema, ""):
+            return integrity
+        attempts = entry["attempts"].get((size, qos_key), 0)
+        failed = attempts - successes(entry, protocol, size, qos_key)
+        if attempts and failed > 0:
+            note = deadline_note(entry, size, qos_key)
+            return f"{integrity} · {failed} of {attempts} failed{', ' + note if note else ''}"
+        return integrity
+
     for size in SIZE_ORDER:
         label = size_label(size)
         if schema == "mqtt":
@@ -569,6 +580,7 @@ def render_client_table(protocol, rows, entry=None):
                         continue
                     duration, goodput = duration_cell(schema, row, side, size)
                     cpu, ram, samples, integrity = resource_cells(row)
+                    integrity = with_failures(integrity, size, qos, side)
                     body.append([label, f"qos {qos}", side, duration,
                                  fmt(row.get("latency")), goodput,
                                  cpu, ram, samples, integrity])
@@ -583,6 +595,7 @@ def render_client_table(protocol, rows, entry=None):
                     continue
                 duration, goodput = duration_cell(schema, row, side, size)
                 cpu, ram, samples, integrity = resource_cells(row)
+                integrity = with_failures(integrity, size, "", side)
                 body.append([label, side, duration, fmt(row.get("latency")),
                              goodput, cpu, ram, samples, integrity])
                 emitted = True
@@ -597,6 +610,7 @@ def render_client_table(protocol, rows, entry=None):
                 continue
             duration, goodput = duration_cell(schema, row, "", size)
             cpu, ram, samples, integrity = resource_cells(row)
+            integrity = with_failures(integrity, size, "", side_key)
             if schema == "http":
                 body.append([label, duration, fmt(row.get("latency_tcp_rtt")),
                              fmt(row.get("latency_ttfb")), goodput,
@@ -794,7 +808,8 @@ def build_footnotes_v2(commit):
 
 - **Statistics.** Every cell aggregates all runs of the selected sweep(s):
   `median [Q1–Q3]` over the repetitions (inclusive quartiles). A single
-  value means one run. **Integrity** shows verified transfers / rows.
+  value means one run. **Integrity** shows verified transfers / rows;
+  `· k of N failed` follows it when k of the N attempts of that size failed.
 - **Failed sizes.** A size that was attempted but produced no verified row
   shows `failed (0/N)`; `k timed out at 6 h` counts transfers stopped at the
   sweep's per-transfer deadline (`runner.py --deadline-h`, recorded in

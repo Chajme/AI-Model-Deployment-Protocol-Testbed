@@ -155,6 +155,10 @@ def test_deadline_timeouts_are_failures_not_missing(tmp_path):
     cell = ex.render_cell(dataset, "http-get", "good", "", 1048576, field, ex.cell_raw)
     assert cell == "1 n=1 33%" + ex.FLAG + " (2 timed out at 6 h)"
 
+    # The per-protocol detail table names the failed attempts too.
+    table = "\n".join(ex.render_client_table("http-get", entry["client"], entry))
+    assert "| True · 2 of 3 failed, 2 timed out at 6 h |" in table
+
 
 def test_attempted_size_without_rows_is_failed_not_not_run(tmp_path):
     manifest = {"protocol": "coap", "network_profile": "good", "sweep_id": "s1",
